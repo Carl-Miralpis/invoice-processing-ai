@@ -1,11 +1,15 @@
 """API for uploading supplier invoices."""
 
-from pathlib import Path
+import logging
+from pathlib import Path as FilePath
+from typing import Annotated
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, UploadFile
+from fastapi import FastAPI, HTTPException, Path, UploadFile
 
-UPLOAD_DIR = Path(__file__).resolve().parent.parent / "uploads"
+from app.extraction import Invoice, extract_invoice
+
+UPLOAD_DIR = FilePath(__file__).resolve().parent.parent / "uploads"
 MAX_FILE_SIZE = 5 * 1024 * 1024  # 5 MB
 
 # The first bytes of a file show its real type. The filename and the
@@ -15,6 +19,13 @@ FILE_SIGNATURES = {
     b"\x89PNG\r\n\x1a\n": ".png",
     b"\xff\xd8\xff": ".jpg",
 }
+
+MIME_TYPES = {".pdf": "application/pdf", ".png": "image/png", ".jpg": "image/jpeg"}
+
+# Show our own log messages (such as which model was used) in the terminal.
+logging.basicConfig(level=logging.INFO)
+
+logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Invoice Processing AI")
 
@@ -51,3 +62,21 @@ def upload_invoice(file: UploadFile) -> dict[str, str | int]:
     (UPLOAD_DIR / f"{invoice_id}{extension}").write_bytes(content)
 
     return {"id": invoice_id, "size_bytes": len(content)}
+
+
+@app.post("/invoices/{invoice_id}/extract")
+def extract(
+    # Only accept IDs we generate, so a request can't reach other files.
+    invoice_id: Annotated[str, Path(pattern="^[0-9a-f]{32}$")],
+) -> Invoice:
+    matches = list(UPLOAD_DIR.glob(f"{invoice_id}.*"))
+    if not matches:
+        raise HTTPException(404, "Invoice not found.")
+
+    file = matches[0]
+    try:
+        return extract_invoice(file.read_bytes(), MIME_TYPES[file.suffix])
+    except Exception:
+        # Log the details for us, but don't expose them to the caller.
+        logger.exception("Extraction failed for invoice %s", invoice_id)
+        raise HTTPException(502, "Could not extract the invoice. Check the server log.")
