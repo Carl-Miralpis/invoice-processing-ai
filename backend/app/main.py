@@ -6,8 +6,10 @@ from typing import Annotated
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Path, UploadFile
+from pydantic import BaseModel
 
 from app.extraction import Invoice, extract_invoice
+from app.validation import Issue, check_invoice
 
 UPLOAD_DIR = FilePath(__file__).resolve().parent.parent / "uploads"
 MAX_FILE_SIZE = 5 * 1024 * 1024  # 5 MB
@@ -28,6 +30,12 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Invoice Processing AI")
+
+
+class ExtractionResult(BaseModel):
+    invoice: Invoice
+    issues: list[Issue]
+    needs_review: bool  # True when a person should check this invoice.
 
 
 def detect_extension(content: bytes) -> str | None:
@@ -68,15 +76,19 @@ def upload_invoice(file: UploadFile) -> dict[str, str | int]:
 def extract(
     # Only accept IDs we generate, so a request can't reach other files.
     invoice_id: Annotated[str, Path(pattern="^[0-9a-f]{32}$")],
-) -> Invoice:
+) -> ExtractionResult:
     matches = list(UPLOAD_DIR.glob(f"{invoice_id}.*"))
     if not matches:
         raise HTTPException(404, "Invoice not found.")
 
     file = matches[0]
     try:
-        return extract_invoice(file.read_bytes(), MIME_TYPES[file.suffix])
+        invoice = extract_invoice(file.read_bytes(), MIME_TYPES[file.suffix])
     except Exception:
         # Log the details for us, but don't expose them to the caller.
         logger.exception("Extraction failed for invoice %s", invoice_id)
         raise HTTPException(502, "Could not extract the invoice. Check the server log.")
+
+    # Validation runs outside the try block so our own bugs aren't hidden as 502s.
+    issues = check_invoice(invoice)
+    return ExtractionResult(invoice=invoice, issues=issues, needs_review=bool(issues))
