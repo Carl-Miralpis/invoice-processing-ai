@@ -32,8 +32,21 @@ def test_returns_extracted_invoice(tmp_path, monkeypatch):
     response = client.post(f"/invoices/{invoice_id}/extract")
 
     assert response.status_code == 200
-    assert response.json()["total"] == 1534.40
+    assert response.json()["invoice"]["total"] == 1534.40
+    assert response.json()["needs_review"] is False
 
 
 def test_unknown_invoice():
     assert client.post(f"/invoices/{'b' * 32}/extract").status_code == 404
+
+
+def test_flags_invoice_with_wrong_total(tmp_path, monkeypatch):
+    wrong = SAMPLE.model_copy(update={"total": 9999.00})
+    monkeypatch.setattr(main, "extract_invoice", lambda content, mime: wrong)
+    invoice_id = "c" * 32
+    (tmp_path / f"{invoice_id}.pdf").write_bytes(b"%PDF-1.4")
+
+    body = client.post(f"/invoices/{invoice_id}/extract").json()
+
+    assert body["needs_review"] is True
+    assert body["issues"][0]["field"] == "total"
