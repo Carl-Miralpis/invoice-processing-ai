@@ -5,9 +5,10 @@ from pathlib import Path as FilePath
 from typing import Annotated
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, Path, UploadFile
+from fastapi import FastAPI, HTTPException, Path, Query, UploadFile
 from pydantic import BaseModel
 
+from app import db
 from app.extraction import Invoice, extract_invoice
 from app.validation import Issue, check_invoice
 
@@ -68,6 +69,7 @@ def upload_invoice(file: UploadFile) -> dict[str, str | int]:
     invoice_id = uuid4().hex
     UPLOAD_DIR.mkdir(exist_ok=True)
     (UPLOAD_DIR / f"{invoice_id}{extension}").write_bytes(content)
+    db.insert_uploaded(invoice_id)
 
     return {"id": invoice_id, "size_bytes": len(content)}
 
@@ -91,4 +93,30 @@ def extract(
 
     # Validation runs outside the try block so our own bugs aren't hidden as 502s.
     issues = check_invoice(invoice)
+
+    duplicate_id = db.find_duplicate(invoice_id, invoice)
+    if duplicate_id:
+        issues.append(
+            Issue(
+                field="invoice_number",
+                message=f"Possible duplicate of invoice {duplicate_id}.",
+            )
+        )
+
+    db.save_result(invoice_id, invoice, issues)
     return ExtractionResult(invoice=invoice, issues=issues, needs_review=bool(issues))
+
+
+@app.get("/invoices")
+def list_invoices(limit: Annotated[int, Query(ge=1, le=100)] = 50) -> list[db.InvoiceRecord]:
+    return db.list_records(limit)
+
+
+@app.get("/invoices/{invoice_id}")
+def get_invoice(
+    invoice_id: Annotated[str, Path(pattern="^[0-9a-f]{32}$")],
+) -> db.InvoiceRecord:
+    record = db.get_record(invoice_id)
+    if record is None:
+        raise HTTPException(404, "Invoice not found.")
+    return record

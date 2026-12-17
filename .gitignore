@@ -16,3 +16,7 @@ node_modules/
 uploads/
 .DS_Store
 Thumbs.db
+
+# Local database (real invoice data must never be committed)
+backend/data/
+*.db
