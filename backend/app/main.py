@@ -6,7 +6,7 @@ from typing import Annotated
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Path, Query, UploadFile
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app import db
 from app.extraction import Invoice, extract_invoice
@@ -45,6 +45,40 @@ def detect_extension(content: bytes) -> str | None:
         if content.startswith(signature):
             return extension
     return None
+
+
+class DecisionRequest(BaseModel):
+    note: str | None = Field(default=None, max_length=500)
+
+
+InvoiceId = Annotated[str, Path(pattern="^[0-9a-f]{32}$")]
+
+
+def find_issues(invoice_id: str, invoice: Invoice) -> list[Issue]:
+    """All problems with an invoice: rule checks plus duplicate detection."""
+    issues = check_invoice(invoice)
+
+    duplicate_id = db.find_duplicate(invoice_id, invoice)
+    if duplicate_id:
+        issues.append(
+            Issue(
+                field="invoice_number",
+                message=f"Possible duplicate of invoice {duplicate_id}.",
+            )
+        )
+    return issues
+
+
+def get_reviewable(invoice_id: str) -> db.InvoiceRecord:
+    """Find an invoice that a person can still correct or decide on."""
+    record = db.get_record(invoice_id)
+    if record is None:
+        raise HTTPException(404, "Invoice not found.")
+    if record.status == db.STATUS_UPLOADED:
+        raise HTTPException(409, "Invoice has not been extracted yet.")
+    if record.status in (db.STATUS_APPROVED, db.STATUS_REJECTED):
+        raise HTTPException(409, f"Invoice was already {record.status}.")
+    return record
 
 
 @app.get("/health")
@@ -92,17 +126,7 @@ def extract(
         raise HTTPException(502, "Could not extract the invoice. Check the server log.")
 
     # Validation runs outside the try block so our own bugs aren't hidden as 502s.
-    issues = check_invoice(invoice)
-
-    duplicate_id = db.find_duplicate(invoice_id, invoice)
-    if duplicate_id:
-        issues.append(
-            Issue(
-                field="invoice_number",
-                message=f"Possible duplicate of invoice {duplicate_id}.",
-            )
-        )
-
+    issues = find_issues(invoice_id, invoice)
     db.save_result(invoice_id, invoice, issues)
     return ExtractionResult(invoice=invoice, issues=issues, needs_review=bool(issues))
 
@@ -120,3 +144,35 @@ def get_invoice(
     if record is None:
         raise HTTPException(404, "Invoice not found.")
     return record
+
+
+@app.put("/invoices/{invoice_id}/corrections")
+def correct_invoice(invoice_id: InvoiceId, corrected: Invoice) -> db.InvoiceRecord:
+    """Replace the extracted data with a person's corrections, then re-check it."""
+    get_reviewable(invoice_id)
+    db.save_result(invoice_id, corrected, find_issues(invoice_id, corrected))
+    return db.get_record(invoice_id)
+
+
+@app.post("/invoices/{invoice_id}/approve")
+def approve_invoice(invoice_id: InvoiceId, request: DecisionRequest) -> db.InvoiceRecord:
+    record = get_reviewable(invoice_id)
+    note = (request.note or "").strip() or None
+
+    # Approving an invoice that still has problems must be explained.
+    if record.status == db.STATUS_NEEDS_REVIEW and note is None:
+        raise HTTPException(422, "A note is required to approve an invoice with issues.")
+
+    db.set_decision(invoice_id, db.STATUS_APPROVED, note)
+    return db.get_record(invoice_id)
+
+
+@app.post("/invoices/{invoice_id}/reject")
+def reject_invoice(invoice_id: InvoiceId, request: DecisionRequest) -> db.InvoiceRecord:
+    get_reviewable(invoice_id)
+    note = (request.note or "").strip() or None
+    if note is None:
+        raise HTTPException(422, "A note is required to reject an invoice.")
+
+    db.set_decision(invoice_id, db.STATUS_REJECTED, note)
+    return db.get_record(invoice_id)
