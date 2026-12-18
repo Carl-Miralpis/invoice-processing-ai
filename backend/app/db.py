@@ -18,6 +18,7 @@ DB_PATH = Path(__file__).resolve().parent.parent / "data" / "invoices.db"
 STATUS_UPLOADED = "uploaded"
 STATUS_NEEDS_REVIEW = "needs_review"  # Extracted, and problems were found.
 STATUS_READY = "ready"  # Extracted, and no problems were found.
+STATUS_APPROVED = "approved"
 STATUS_REJECTED = "rejected"
 
 SCHEMA = """
@@ -29,9 +30,15 @@ CREATE TABLE IF NOT EXISTS invoices (
     invoice_number TEXT,
     total          REAL,
     invoice_json   TEXT,
-    issues_json    TEXT
+    issues_json    TEXT,
+    review_note    TEXT,
+    reviewed_at    TEXT
 )
 """
+
+# Columns added after the first version. Databases created earlier get them
+# added automatically, so nobody has to delete their data.
+LATER_COLUMNS = ("review_note", "reviewed_at")
 
 
 class InvoiceRecord(BaseModel):
@@ -40,6 +47,8 @@ class InvoiceRecord(BaseModel):
     status: str
     invoice: Invoice | None  # None until the invoice has been extracted.
     issues: list[Issue]
+    review_note: str | None
+    reviewed_at: str | None
 
 
 @contextmanager
@@ -50,6 +59,7 @@ def connect() -> Iterator[sqlite3.Connection]:
     conn.row_factory = sqlite3.Row
     try:
         conn.execute(SCHEMA)
+        add_missing_columns(conn)
         yield conn
         conn.commit()
     except Exception:
@@ -57,6 +67,14 @@ def connect() -> Iterator[sqlite3.Connection]:
         raise
     finally:
         conn.close()
+
+
+def add_missing_columns(conn: sqlite3.Connection) -> None:
+    existing = {row["name"] for row in conn.execute("PRAGMA table_info(invoices)")}
+    for column in LATER_COLUMNS:
+        if column not in existing:
+            # The names come from the constant above, never from user input.
+            conn.execute(f"ALTER TABLE invoices ADD COLUMN {column} TEXT")
 
 
 def to_record(row: sqlite3.Row) -> InvoiceRecord:
@@ -67,6 +85,8 @@ def to_record(row: sqlite3.Row) -> InvoiceRecord:
         status=row["status"],
         invoice=Invoice.model_validate_json(invoice_json) if invoice_json else None,
         issues=[Issue(**i) for i in json.loads(issues_json or "[]")],
+        review_note=row["review_note"],
+        reviewed_at=row["reviewed_at"],
     )
 
 
@@ -108,6 +128,15 @@ def save_result(invoice_id: str, invoice: Invoice, issues: list[Issue]) -> str:
             ),
         )
     return status
+
+
+def set_decision(invoice_id: str, status: str, note: str | None) -> None:
+    reviewed_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    with connect() as conn:
+        conn.execute(
+            "UPDATE invoices SET status = ?, review_note = ?, reviewed_at = ? WHERE id = ?",
+            (status, note, reviewed_at, invoice_id),
+        )
 
 
 def get_record(invoice_id: str) -> InvoiceRecord | None:
